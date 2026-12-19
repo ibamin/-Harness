@@ -177,9 +177,131 @@ Pipeline: `ThreatAnalyst output → PolicyExpert input → EQL DetectionRule`
 4. **JSON 출력 품질 일관적으로 우수** — 4회 모두 첫 시도 Pydantic 검증 통과
 5. **자체 추론 능력**: 입력에 없는 ATT&CK 기법을 자체 분석하여 추가 (T1036.005, T1095, T1140 등)
 
+---
+
+## Test 5: FP/FN Feedback Loop Chain Test
+
+**Status**: PASS — 3 iterations → CONVERGED
+**Date**: 2026-12-19
+
+### Configuration
+
+| 항목 | 값 |
+|------|-----|
+| PolicyExpert → ThreatAnalyst 루프 | FeedbackLoopConfig |
+| Max Iterations | 5 |
+| FP Threshold | ≤ 5% |
+| FN Threshold | ≤ 3% |
+| Rule Format | Sigma |
+| Positive Samples | 5 (pos_001~pos_005) |
+| Benign Samples | 5 (ben_001~ben_005) |
+
+### Test Samples
+
+**Positive (악성 행위)**:
+- pos_001: PowerShell -EncodedCommand -WindowStyle Hidden from unknown.exe (Desktop)
+- pos_002: cmd.exe /c spawned by dropped exe (AppData), Run key persistence
+- pos_003: PowerShell -EncodedCommand from WINWORD.EXE (macro)
+- pos_004: PowerShell -WindowStyle Hidden -EncodedCommand from AppData\Roaming
+- pos_005: wscript.exe spawns PowerShell -EncodedCommand -WindowStyle Hidden
+
+**Benign (정상 행위)**:
+- ben_001: SCCM ccmexec.exe → PowerShell -EncodedCommand, SYSTEM
+- ben_002: Ansible wsmprovhost.exe → PowerShell -EncodedCommand
+- ben_003: GPO gpscript.exe → PowerShell -WindowStyle Hidden, SYSTEM
+- ben_004: IT admin PowerShell -EncodedCommand from C:\AdminTools\console.exe
+- ben_005: Windows Update svchost.exe → PowerShell, SYSTEM
+
+### Iteration Results
+
+#### Iteration 1: Initial Rule → High FN
+
+| Metric | Value | Threshold | Status |
+|--------|-------|-----------|--------|
+| TP | 2 | - | - |
+| FP | 0 | ≤5% | PASS |
+| FN | 3 | ≤3% | **FAIL (60%)** |
+
+**FN Root Causes**:
+1. pos_002: cmd.exe — 룰이 PowerShell만 탐지 (cmd.exe 미포함)
+2. pos_003: -EncodedCommand만 사용, -WindowStyle Hidden 없음 — 룰이 AND 조건
+3. pos_005: wscript.exe → PowerShell — System32 경로 blanket filter에 의해 차단
+
+#### Iteration 2: Refined Rule → FP 발생
+
+**PolicyExpert 개선 사항**:
+- Blanket System32 filter 제거
+- Multi-selection OR 구조: powershell_encoded OR powershell_hidden OR cmd_suspicious OR lolbin_spawn_powershell
+- cmd.exe, LOLBin(wscript/cscript/mshta) 탐지 추가
+
+| Metric | Value | Threshold | Status |
+|--------|-------|-----------|--------|
+| TP | 5 | - | - |
+| FP | 1 | ≤5% | **FAIL (20%)** |
+| FN | 0 | ≤3% | PASS |
+
+**FP Root Cause**:
+- ben_004: IT admin console.exe (C:\AdminTools) → selection_powershell_encoded 매칭, filter 미적용
+
+#### Iteration 3: Final Rule → Converged
+
+**PolicyExpert 개선 사항**:
+- filter_admin_tools 추가: ParentImage|contains AdminTools, ManagementConsole, ITConsole, RemoteAdmin
+
+| Metric | Value | Threshold | Status |
+|--------|-------|-----------|--------|
+| TP | 5 | - | PASS |
+| FP | 0 | ≤5% | PASS (0%) |
+| FN | 0 | ≤3% | PASS (0%) |
+
+**Verdict**: **CONVERGED**
+
+### Convergence Summary
+
+```
+Iteration 1: FP=0%, FN=60% → FAIL (FN)
+Iteration 2: FP=20%, FN=0% → FAIL (FP)
+Iteration 3: FP=0%, FN=0%  → CONVERGED
+```
+
+### Edge Cases
+
+1. ben_005 (svchost.exe)는 selection에 매칭되지 않아 TN — -EncodedCommand 플래그 추가 시 filter 필요
+2. filter_admin_tools의 ParentImage|contains 패턴은 악성코드가 AdminTools 경로를 사용할 경우 우회 가능
+3. 3회 반복으로 수렴 — max_iterations=5 설정은 충분한 여유
+
+### Key Findings
+
+1. **피드백 루프 메커니즘 검증**: PolicyExpert ↔ ThreatAnalyst 간 FP/FN 피드백이 실제 룰 품질을 개선
+2. **반복별 개선 패턴**: FN 해결 → FP 발생 → FP 해결 (전형적인 precision-recall tradeoff 조정 과정)
+3. **자동 수렴 판정**: FeedbackLoopConfig 기준(FP≤5%, FN≤3%)으로 명확한 종료 조건
+4. **Fable 5.2 연속 사용 성공**: 6회 연속 Fable fork 모두 safety classifier 거부 없음
+5. **구조화된 피드백**: JSON 기반 ValidationReport → 다음 iteration prompt 자동 구성 가능
+
+---
+
+## Overall Test Summary (Updated)
+
+| Test | Agent(s) | Model | Format/Output | Result |
+|------|----------|-------|---------------|--------|
+| Test 1 | PolicyExpert (standalone) | Fable 5.2 | Sigma | 9/9 PASS |
+| Test 2 | ThreatAnalyst (standalone) | Fable 5.2 | BehaviorReport | 10/10 PASS |
+| Test 3 | ThreatAnalyst → PolicyExpert (chain) | Fable 5.2 | EQL | 10/10 PASS |
+| Test 4 | Reverser (standalone) | Fable 5.2 | ReverseReport | 14/14 PASS |
+| Test 5 | PolicyExpert ↔ ThreatAnalyst (FP/FN loop) | Fable 5.2 | Sigma (3 iterations) | CONVERGED |
+
+**총 43/43 단위 검증 + 피드백 루프 수렴 확인 (100%)**
+
+### 핵심 검증 결과
+
+1. **Fable 5.2에서 모든 에이전트 safety classifier 거부 0건**
+2. **FP/FN 피드백 루프**: 3회 반복으로 수렴, 자동화 가능 확인
+3. **JSON 출력 품질 일관적으로 우수** — 모든 시도에서 Pydantic 검증 통과
+4. **자체 추론 능력**: 입력에 없는 ATT&CK 기법을 자체 분석하여 추가
+
 ## Next Steps
 
 - [ ] YARA 형식 테스트
-- [ ] FP/FN 피드백 루프 체인 테스트
-- [ ] base.py / harness.py 재작성 시작
 - [ ] WebSecurity / SecurityDev smoke test
+- [ ] base.py / harness.py / feedback/loop.py 재작성 (Claude Code Agent/Fork 기반)
+- [ ] E2E 통합 테스트
