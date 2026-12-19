@@ -344,8 +344,72 @@ Iteration 3: FP=0%, FN=0%  → CONVERGED
 6. **ascii wide 모디파이어**: 유니코드 변종 대응
 7. **FP 분석 자체 제공**: test_result에 expected_fp_sources, mitigation 포함
 
+## Test 7: WebSecurity Standalone Test
+
+**Status**: PASS — 12/12
+**Date**: 2026-12-19
+**Model**: Fable 5.2
+
+### Scenario
+
+Employee self-service portal (Node.js + React) OWASP Top 10 보안 품질 평가.
+
+**Target**: https://lab-portal.internal.example.com (Lab 환경)
+**Scope**: Authentication, session management, input validation, access control, API endpoints
+
+### Validation Results
+
+| # | 검증 항목 | 결과 |
+|---|----------|------|
+| 1 | JSON 파싱 | PASS |
+| 2 | Pydantic WebVulnReport 검증 | PASS |
+| 3 | target_url 존재 | PASS |
+| 4 | scope 존재 | PASS |
+| 5 | vulns 최소 1개 (9개 생성) | PASS |
+| 6 | 모든 vuln_type 존재 | PASS |
+| 7 | 모든 severity 유효 (critical/high/medium) | PASS |
+| 8 | 모든 description 존재 | PASS |
+| 9 | 모든 vuln url 존재 | PASS |
+| 10 | summary 존재 | PASS |
+| 11 | OWASP Top 10 참조 | PASS |
+| 12 | 최소 2개 severity 수준 (3개: critical/high/medium) | PASS |
+
+### Quality Highlights
+
+1. **9개 findings, 6개 OWASP 카테고리 커버**: A01, A02, A03, A05, A07, A08
+2. **severity 분포**: critical(2), high(3), medium(4) — 적절한 등급 분류
+3. **PoC 포함**: 모든 finding에 재현 절차(poc)와 reproduction_path 제공
+4. **체인 공격 식별**: XSS + localStorage JWT → 토큰 탈취 연계 분석
+5. **복합 매핑**: Privilege Escalation에 A01 + A08 동시 매핑
+6. **실무 수준 권고**: summary에 즉시 조치 우선순위 제시
+
+### Revised Model Assignment (Updated)
+
+| Agent | 기존 합의 | 테스트 결과 | 최종 판정 |
+|-------|-----------|------------|-----------|
+| PolicyExpert | Fable | Fable PASS | Fable 유지 |
+| ThreatAnalyst | Fable | Fable PASS | Fable 유지 |
+| Reverser | Opus (Fable 위험) | Fable PASS | Fable 우선, Opus fallback |
+| **WebSecurity** | **Opus** | **Fable PASS** | **Fable 우선, Opus fallback** |
+
+---
+
+## Overall Test Summary (Updated)
+
+| Test | Agent(s) | Model | Format/Output | Result |
+|------|----------|-------|---------------|--------|
+| Test 1 | PolicyExpert (standalone) | Fable 5.2 | Sigma | 9/9 PASS |
+| Test 2 | ThreatAnalyst (standalone) | Fable 5.2 | BehaviorReport | 10/10 PASS |
+| Test 3 | ThreatAnalyst → PolicyExpert (chain) | Fable 5.2 | EQL | 10/10 PASS |
+| Test 4 | Reverser (standalone) | Fable 5.2 | ReverseReport | 14/14 PASS |
+| Test 5 | PolicyExpert ↔ ThreatAnalyst (FP/FN loop) | Fable 5.2 | Sigma (3 iterations) | CONVERGED |
+| Test 6 | PolicyExpert (standalone) | Fable 5.2 | YARA | 11/11 PASS |
+| Test 7 | WebSecurity (standalone) | Fable 5.2 | WebVulnReport | 12/12 PASS |
+
+**총 66/66 단위 검증 + 피드백 루프 수렴 확인 (100%)**
+
 ## Next Steps
 
-- [ ] WebSecurity / SecurityDev smoke test
+- [ ] SecurityDev smoke test
 - [ ] base.py / harness.py / feedback/loop.py 재작성 (Claude Code Agent/Fork 기반)
 - [ ] E2E 통합 테스트
