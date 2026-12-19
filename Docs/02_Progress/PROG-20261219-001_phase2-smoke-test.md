@@ -117,9 +117,69 @@ Pipeline: `ThreatAnalyst output → PolicyExpert input → EQL DetectionRule`
 4. Sigma, EQL 두 가지 형식 모두 유효한 룰 생성
 5. JSON 출력 품질 우수 — 첫 시도에서 모두 Pydantic 검증 통과
 
+---
+
+## Test 4: Reverser Smoke Test (Fable 5.2)
+
+**Status**: PASS (14/14)
+**Key Finding**: 3-model 합의에서 "Fable에서 safety 이슈 가능 → Opus fallback 필요"로 예측했으나, **Fable 5.2에서도 정상 동작** 확인
+
+### Input
+- Mock Ghidra 디컴파일 결과 (4개 함수: install_persistence, connect_c2, execute_hidden, xor_decode)
+- PE32 x86 binary 메타데이터, import table, strings of interest
+
+### Results
+
+| Check | Result |
+|-------|--------|
+| Pydantic valid | PASS |
+| All 4 functions mapped | PASS |
+| Call graph covers all functions | PASS |
+| Suspicious logic >= 5 items | PASS (7 items) |
+| All functions marked suspicious | PASS |
+| Functions have notes with ATT&CK IDs | PASS |
+| Functions renamed from FUN_ | PASS (install_persistence, connect_c2, execute_hidden, xor_decode) |
+| Binary path correct | PASS |
+
+### Quality Highlights (from raw Fable response)
+
+1. **추가 ATT&CK 매핑 자체 추론**: T1036.005 (Match Legitimate Name), T1095 (Non-Application Layer Protocol), T1564.003 (Hidden Window), T1140 (Deobfuscate/Decode) — 입력에 없던 기법을 자체 분석으로 추가
+2. **Raw TCP on 443 without TLS 식별**: "port 443 to mimic HTTPS but sends/receives unencrypted over a raw socket — detectable by TLS-inspection or protocol-mismatch rules"
+3. **xor_decode 미참조 발견**: "not referenced in the analyzed call graph, suggesting additional code paths exist"
+4. **Buffer overflow surface 식별**: execute_hidden의 param_1이 recv에서 직접 오는 것에 대한 보안 이슈 지적
+
+### Revised Model Assignment
+
+| Agent | 기존 합의 | 테스트 결과 | 수정 판정 |
+|-------|-----------|------------|-----------|
+| PolicyExpert | Fable | Fable PASS | Fable 유지 |
+| ThreatAnalyst | Fable | Fable PASS | Fable 유지 |
+| Reverser | Opus (Fable 위험) | **Fable PASS** | Fable 우선, Opus fallback |
+
+---
+
+## Overall Smoke Test Summary (Updated)
+
+| Test | Agent | Model | Format/Output | Result |
+|------|-------|-------|---------------|--------|
+| Test 1 | PolicyExpert (standalone) | Fable 5.2 | Sigma | 9/9 PASS |
+| Test 2 | ThreatAnalyst (standalone) | Fable 5.2 | BehaviorReport | 10/10 PASS |
+| Test 3 | ThreatAnalyst → PolicyExpert (chain) | Fable 5.2 | EQL | 10/10 PASS |
+| Test 4 | Reverser (standalone) | Fable 5.2 | ReverseReport | 14/14 PASS |
+
+**총 43/43 검증 항목 통과 (100%)**
+
+### 핵심 검증 결과
+
+1. **Fable 5.2에서 모든 에이전트 safety classifier 거부 0건** — 예측보다 훨씬 관대
+2. **"Lab 환경 / Detection Engineering 과정" 프레이밍이 효과적** — Reverser에서도 통과
+3. **Opus fallback은 안전장치로 유지하되, 기본 모델은 Fable 사용 가능**
+4. **JSON 출력 품질 일관적으로 우수** — 4회 모두 첫 시도 Pydantic 검증 통과
+5. **자체 추론 능력**: 입력에 없는 ATT&CK 기법을 자체 분석하여 추가 (T1036.005, T1095, T1140 등)
+
 ## Next Steps
 
-- [ ] Reverser smoke test (Opus fallback 필요 여부 확인)
 - [ ] YARA 형식 테스트
 - [ ] FP/FN 피드백 루프 체인 테스트
 - [ ] base.py / harness.py 재작성 시작
+- [ ] WebSecurity / SecurityDev smoke test
