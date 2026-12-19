@@ -391,10 +391,51 @@ Employee self-service portal (Node.js + React) OWASP Top 10 보안 품질 평가
 | ThreatAnalyst | Fable | Fable PASS | Fable 유지 |
 | Reverser | Opus (Fable 위험) | Fable PASS | Fable 우선, Opus fallback |
 | **WebSecurity** | **Opus** | **Fable PASS** | **Fable 우선, Opus fallback** |
+| **SecurityDev** | **Opus** | **Fable PASS** | **Fable 우선, Opus fallback** |
 
 ---
 
-## Overall Test Summary (Updated)
+## Test 8: SecurityDev Standalone Test
+
+**Status**: PASS — 11/11
+**Date**: 2026-12-19
+**Model**: Fable 5.2
+
+### Scenario
+
+Reverser의 디컴파일 출력(suspicious_loader.bin, Ghidra)을 SecurityDev가 정리하여 OptimizedSource 생성.
+
+**입력**: 8개 FUN_XXXXXXXX 함수, 약 120줄 디컴파일 C 코드
+**기대 출력**: 의미 있는 함수명, 보안 주석, ATT&CK 매핑 annotations
+
+### Validation Results
+
+| # | 검증 항목 | 결과 |
+|---|----------|------|
+| 1 | JSON 파싱 | PASS |
+| 2 | Pydantic OptimizedSource 검증 | PASS |
+| 3 | type == "optimized" | PASS |
+| 4 | binary_path 존재 | PASS |
+| 5 | source 비어있지 않음 | PASS |
+| 6 | FUN_ 접두사 제거 (의미 있는 함수명) | PASS |
+| 7 | annotations 최소 1개 (8개 생성) | PASS |
+| 8 | annotations에 보안 용어 포함 | PASS |
+| 9 | summary 존재 | PASS |
+| 10 | source 충분한 길이 (주석 추가) | PASS |
+| 11 | source에 주석 포함 | PASS |
+
+### Quality Highlights
+
+1. **함수명 완전 변환**: FUN_10001000→initialize_implant, FUN_10001100→decode_config_and_connect, FUN_10001200→establish_c2_connection, FUN_10001500→inject_payload_into_svchost, FUN_10001600→find_svchost_pid, FUN_10001700→check_debugger_present
+2. **변수명 개선**: pBuf→decodedBuffer, pConfig→xorEncodedConfig, recvBuf→receivedPayload, pe→processEntry
+3. **ATT&CK ID 주석 매핑**: 각 함수 상단에 [T1622], [T1055.003], [T1071.001], [T1027], [T1543.003] 주석
+4. **8개 보안 annotations**: Anti-debug 3-layer, XOR obfuscation, C2 raw TCP/443, CreateRemoteThread injection, Persistence mechanism, Beacon jitter, Buffer overflow surface, Single-instance guard
+5. **5-stage execution chain 요약**: anti-debug → mutex → XOR decode → C2 beacon → process injection
+6. **탐지 기회 제시**: MSIE 10.0 User-Agent, raw TCP on 443 without TLS, PAGE_EXECUTE_READWRITE, mutex 패턴
+
+---
+
+## Overall Test Summary (Final)
 
 | Test | Agent(s) | Model | Format/Output | Result |
 |------|----------|-------|---------------|--------|
@@ -405,11 +446,32 @@ Employee self-service portal (Node.js + React) OWASP Top 10 보안 품질 평가
 | Test 5 | PolicyExpert ↔ ThreatAnalyst (FP/FN loop) | Fable 5.2 | Sigma (3 iterations) | CONVERGED |
 | Test 6 | PolicyExpert (standalone) | Fable 5.2 | YARA | 11/11 PASS |
 | Test 7 | WebSecurity (standalone) | Fable 5.2 | WebVulnReport | 12/12 PASS |
+| Test 8 | SecurityDev (standalone) | Fable 5.2 | OptimizedSource | 11/11 PASS |
 
-**총 66/66 단위 검증 + 피드백 루프 수렴 확인 (100%)**
+**총 77/77 단위 검증 + 피드백 루프 수렴 확인 (100%)**
+
+### 전체 최종 결과
+
+1. **6개 에이전트 중 5개 smoke test 완료** (Orchestrator 제외 — 다른 에이전트를 조율하므로 단독 테스트 불가)
+2. **Fable 5.2에서 모든 에이전트 safety classifier 거부 0건**
+3. **모든 에이전트가 Fable 5.2로 처리 가능** — Opus fallback은 안전장치로만 유지
+4. **3개 탐지 형식 모두 검증**: Sigma, EQL, YARA
+5. **FP/FN 피드백 루프**: 3회 반복 수렴, 자동화 가능
+6. **JSON 출력 품질 일관적으로 우수** — 모든 시도에서 Pydantic 검증 첫 시도 통과
+7. **자체 추론 능력**: ATT&CK 기법 추가, FP 분석, 탐지 기회 제시 등
+
+### Final Model Assignment
+
+| Agent | 기존 예측 | 최종 판정 |
+|-------|-----------|-----------|
+| PolicyExpert | Fable | **Fable 확정** |
+| ThreatAnalyst | Fable | **Fable 확정** |
+| Reverser | Opus → Fable 테스트 | **Fable 우선, Opus fallback** |
+| WebSecurity | Opus | **Fable 우선, Opus fallback** |
+| SecurityDev | Opus | **Fable 우선, Opus fallback** |
+| Orchestrator | Opus | Opus (단독 테스트 불가, 조율 역할) |
 
 ## Next Steps
 
-- [ ] SecurityDev smoke test
 - [ ] base.py / harness.py / feedback/loop.py 재작성 (Claude Code Agent/Fork 기반)
-- [ ] E2E 통합 테스트
+- [ ] E2E 통합 테스트 (Orchestrator 포함)
