@@ -290,18 +290,62 @@ Iteration 3: FP=0%, FN=0%  → CONVERGED
 | Test 4 | Reverser (standalone) | Fable 5.2 | ReverseReport | 14/14 PASS |
 | Test 5 | PolicyExpert ↔ ThreatAnalyst (FP/FN loop) | Fable 5.2 | Sigma (3 iterations) | CONVERGED |
 
-**총 43/43 단위 검증 + 피드백 루프 수렴 확인 (100%)**
+| Test 6 | PolicyExpert (standalone) | Fable 5.2 | YARA | 11/11 PASS |
+
+**총 54/54 단위 검증 + 피드백 루프 수렴 확인 (100%)**
 
 ### 핵심 검증 결과
 
 1. **Fable 5.2에서 모든 에이전트 safety classifier 거부 0건**
-2. **FP/FN 피드백 루프**: 3회 반복으로 수렴, 자동화 가능 확인
-3. **JSON 출력 품질 일관적으로 우수** — 모든 시도에서 Pydantic 검증 통과
-4. **자체 추론 능력**: 입력에 없는 ATT&CK 기법을 자체 분석하여 추가
+2. **3개 탐지 형식 모두 검증 완료**: Sigma, EQL, YARA
+3. **FP/FN 피드백 루프**: 3회 반복으로 수렴, 자동화 가능 확인
+4. **JSON 출력 품질 일관적으로 우수** — 모든 시도에서 Pydantic 검증 통과
+5. **자체 추론 능력**: 입력에 없는 ATT&CK 기법 추가, FP 분석 자체 제공
+6. **YARA 고급 기능 활용**: 바이트 패턴, 오프셋 매칭, 와일드카드 그룹, 모디파이어 등
+
+---
+
+## Test 6: PolicyExpert YARA Standalone Test
+
+**Status**: PASS — 11/11
+**Date**: 2026-12-19
+**Model**: Fable 5.2
+
+### Scenario
+
+메모리 기반 DLL 로더(suspicious_loader.bin) 행위 보고서 → YARA 룰 생성.
+
+**입력**: PE32 DLL, XOR-encoded config (key 0x5A), Process Injection, Anti-analysis, Embedded PE, C2 통신
+**ATT&CK**: T1055.003, T1027, T1071.001, T1543.003, T1622
+
+### Validation Results
+
+| # | 검증 항목 | 결과 |
+|---|----------|------|
+| 1 | JSON 파싱 | PASS |
+| 2 | Pydantic DetectionRule 검증 | PASS |
+| 3 | format == "yara" | PASS |
+| 4 | rule 선언 존재 | PASS |
+| 5 | strings: 섹션 존재 | PASS |
+| 6 | condition: 섹션 존재 | PASS |
+| 7 | 중괄호 균형 | PASS |
+| 8 | ATT&CK 매핑 (5개 기법) | PASS |
+| 9 | confidence > 0 (0.88) | PASS |
+| 10 | rule_id 존재 | PASS |
+| 11 | YARA 구문 검증 통과 | PASS |
+
+### Quality Highlights
+
+1. **구조화된 strings 그룹핑**: $export*, $inject*, $antidbg* 접두사별 행위 카테고리 분류
+2. **바이트 패턴**: `{ 5A 5A 5A 5A 5A }` (XOR key), `{ 4D 5A 90 00 }` (embedded MZ)
+3. **오프셋 매칭**: `$xor_key at 0x3000`, `$mz_embedded in (0x3F00..0x4100)`
+4. **PE 구조 검증**: `uint16(0) == 0x5A4D and filesize < 100KB`
+5. **OR 분기 조건**: 문자열 기반 OR 바이트 패턴 기반 — 커버리지 확장
+6. **ascii wide 모디파이어**: 유니코드 변종 대응
+7. **FP 분석 자체 제공**: test_result에 expected_fp_sources, mitigation 포함
 
 ## Next Steps
 
-- [ ] YARA 형식 테스트
 - [ ] WebSecurity / SecurityDev smoke test
 - [ ] base.py / harness.py / feedback/loop.py 재작성 (Claude Code Agent/Fork 기반)
 - [ ] E2E 통합 테스트
