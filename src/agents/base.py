@@ -1,4 +1,14 @@
-"""Base agent class for all MDR harness agents."""
+"""Base agent class for the MDR harness — Claude Code Agent/Fork edition.
+
+API 의존 없이 동작하는 "Prompt-as-Code" 패턴:
+1. prepare()  — 로컬 도구 실행 → 결과 수집 → 프롬프트 조립
+2. parse()    — fork 응답 텍스트 → Pydantic 모델 반환
+3. run_tool() — 개별 도구 직접 실행 (외부에서 사용)
+
+실제 LLM 호출(fork 생성)은 이 클래스가 하지 않습니다.
+호출 측(harness.py 또는 사용자의 Claude Code 세션)이 prepare()로 프롬프트를
+받아 fork를 실행하고, 응답을 parse()에 넘깁니다.
+"""
 
 from __future__ import annotations
 
@@ -7,22 +17,17 @@ import logging
 from abc import ABC, abstractmethod
 from typing import Any, Callable
 
-from anthropic import Anthropic
 from pydantic import BaseModel
 
-from ..config import AgentConfig
+from ..agent_prompts import PROFILES, AgentProfile
 from ..governance.audit import AuditLogger
 from ..models.enums import AgentRole
+from ..output_parser import parse_and_validate
+from ..prompt_builder import build_prompt
 
 logger = logging.getLogger(__name__)
 
 ToolHandler = Callable[[dict[str, Any]], dict[str, Any] | str]
-
-
-class AgentMessage(BaseModel):
-    role: str
-    content: str
-    metadata: dict[str, Any] = {}
 
 
 class ToolResult(BaseModel):
@@ -31,51 +36,56 @@ class ToolResult(BaseModel):
     result: dict[str, Any] | str
 
 
-class BaseAgent(ABC):
-    """Base class for all MDR harness agents.
+class PreparedPrompt(BaseModel):
+    """prepare()가 반환하는 구조체."""
+    agent_role: str
+    model_preference: str
+    prompt_text: str
+    output_model_name: str
+    tool_results: list[ToolResult] = []
 
-    Each agent has a role, a system prompt, tool definitions, and
-    tool handlers. The agentic loop (_run_agentic_loop) sends tools
-    to the LLM, executes tool_use responses via registered handlers,
-    and feeds results back until the LLM produces a final text answer.
+
+class BaseAgent(ABC):
+    """Prompt-as-Code 패턴 기반 에이전트.
+
+    API 호출을 하지 않습니다. prepare() → fork → parse() 순서로 사용합니다.
     """
 
     role: AgentRole
-    system_prompt: str
 
-    def __init__(
-        self,
-        config: AgentConfig | None = None,
-        audit_logger: AuditLogger | None = None,
-        client: Anthropic | None = None,
-    ):
-        self._config = config or AgentConfig()
+    def __init__(self, audit_logger: AuditLogger | None = None):
         self._audit = audit_logger or AuditLogger()
-        self._client = client or Anthropic()
-        self._conversation: list[dict[str, Any]] = []
         self._tool_handlers: dict[str, ToolHandler] = {}
         self._register_tool_handlers()
 
+    @property
+    def profile(self) -> AgentProfile:
+        return PROFILES[self.role]
+
     @abstractmethod
     def get_tools(self) -> list[dict[str, Any]]:
-        """Return tool definitions available to this agent."""
+        """이 에이전트가 사용할 수 있는 도구 정의 목록."""
         ...
 
     @abstractmethod
     def _register_tool_handlers(self) -> None:
-        """Register tool name -> handler function mappings."""
+        """도구 이름 → 핸들러 함수를 등록합니다."""
         ...
 
     @abstractmethod
-    async def process(self, input_data: dict[str, Any]) -> BaseModel:
-        """Process input and return a typed output contract."""
+    def _output_model(self) -> type[BaseModel]:
+        """이 에이전트의 출력 Pydantic 모델 클래스."""
         ...
 
     def register_handler(self, tool_name: str, handler: ToolHandler) -> None:
         self._tool_handlers[tool_name] = handler
 
-    def _execute_tool(self, tool_name: str, tool_input: dict[str, Any]) -> str:
-        """Execute a registered tool handler and return its result as JSON string."""
+    # ------------------------------------------------------------------ #
+    # Tool execution (로컬)
+    # ------------------------------------------------------------------ #
+
+    def run_tool(self, tool_name: str, tool_input: dict[str, Any]) -> str:
+        """등록된 도구를 실행하고 결과를 JSON 문자열로 반환합니다."""
         handler = self._tool_handlers.get(tool_name)
         if not handler:
             error = {"error": f"Unknown tool: {tool_name}"}
@@ -96,119 +106,67 @@ class BaseAgent(ABC):
             return result
         return json.dumps(result, ensure_ascii=False, default=str)
 
-    def _run_agentic_loop(
-        self,
-        messages: list[dict[str, Any]],
-        max_turns: int = 10,
-    ) -> tuple[str, list[ToolResult]]:
-        """Run the tool-use agentic loop.
+    def run_tools_for_input(
+        self, input_data: dict[str, Any]
+    ) -> tuple[dict[str, Any], list[ToolResult]]:
+        """입력 데이터에 따라 필요한 도구를 실행합니다.
 
-        1. Call LLM with messages + tools
-        2. If response contains tool_use blocks, execute each tool,
-           append assistant message + tool results, loop back to 1
-        3. If response is text-only (or stop_reason == "end_turn"),
-           return accumulated text and tool execution history
-
-        Returns (final_text, tool_results_history).
+        하위 클래스에서 오버라이드하여 도구 실행 순서를 정의합니다.
+        기본 구현은 도구를 실행하지 않고 input_data를 그대로 반환합니다.
         """
-        tools = self.get_tools()
-        tool_history: list[ToolResult] = []
+        return input_data, []
 
-        for turn in range(max_turns):
-            kwargs: dict[str, Any] = {
-                "model": self._config.model,
-                "max_tokens": self._config.max_tokens,
-                "temperature": self._config.temperature,
-                "system": self.system_prompt,
-                "messages": messages,
-            }
-            if tools:
-                kwargs["tools"] = tools
+    # ------------------------------------------------------------------ #
+    # Prompt-as-Code: prepare → (외부 fork) → parse
+    # ------------------------------------------------------------------ #
 
-            self._audit.log_agent_call(
-                self.role,
-                f"loop_turn={turn} last_msg_role={messages[-1].get('role', '?')}"
-            )
-
-            response = self._client.messages.create(**kwargs)
-
-            has_tool_use = any(b.type == "tool_use" for b in response.content)
-
-            if not has_tool_use:
-                text = "".join(b.text for b in response.content if b.type == "text")
-                return text, tool_history
-
-            # Build assistant message preserving all content blocks
-            assistant_content = []
-            tool_uses = []
-            for block in response.content:
-                if block.type == "text":
-                    assistant_content.append({"type": "text", "text": block.text})
-                elif block.type == "tool_use":
-                    assistant_content.append({
-                        "type": "tool_use",
-                        "id": block.id,
-                        "name": block.name,
-                        "input": block.input,
-                    })
-                    tool_uses.append(block)
-
-            messages.append({"role": "assistant", "content": assistant_content})
-
-            # Execute each tool and build tool_result messages
-            tool_results_content = []
-            for block in tool_uses:
-                result_str = self._execute_tool(block.name, block.input)
-                tool_results_content.append({
-                    "type": "tool_result",
-                    "tool_use_id": block.id,
-                    "content": result_str,
-                })
-                tool_history.append(ToolResult(
-                    tool_name=block.name,
-                    tool_input=block.input,
-                    result=result_str,
-                ))
-
-            messages.append({"role": "user", "content": tool_results_content})
-
-        logger.warning("Agentic loop hit max_turns=%d for %s", max_turns, self.role)
-        return "", tool_history
-
-    def _call_llm(
+    def prepare(
         self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-    ) -> str:
-        """Single-shot LLM call (text-only extraction, no tool loop).
+        input_data: dict[str, Any],
+        *,
+        extra_instructions: str = "",
+    ) -> PreparedPrompt:
+        """로컬 도구 실행 후 fork용 프롬프트를 조립합니다.
 
-        Use _run_agentic_loop() for tool-use workflows.
+        Returns
+        -------
+        PreparedPrompt
+            agent_role, model_preference, prompt_text, tool_results 포함.
+            호출 측은 prompt_text를 fork에 전달하고 응답을 parse()에 넘깁니다.
         """
-        kwargs: dict[str, Any] = {
-            "model": self._config.model,
-            "max_tokens": self._config.max_tokens,
-            "temperature": self._config.temperature,
-            "system": self.system_prompt,
-            "messages": messages,
-        }
-        if tools:
-            kwargs["tools"] = tools
+        enriched_data, tool_results = self.run_tools_for_input(input_data)
 
-        self._audit.log_agent_call(self.role, messages[-1].get("content", "")[:200])
-        response = self._client.messages.create(**kwargs)
+        self._audit.log_agent_call(
+            self.role,
+            f"prepare: input_keys={list(enriched_data.keys())} "
+            f"tools_run={len(tool_results)}",
+        )
 
-        return "".join(b.text for b in response.content if b.type == "text")
+        prompt_text = build_prompt(
+            system_prompt=self.profile.system_prompt,
+            input_data=enriched_data,
+            output_model=self._output_model(),
+            soften_terms=self.profile.soften_terms,
+            extra_instructions=extra_instructions,
+        )
 
-    def _parse_json_response(self, text: str) -> dict[str, Any]:
-        """Extract JSON from LLM response."""
-        start = text.find("{")
-        end = text.rfind("}") + 1
-        if start == -1 or end == 0:
-            start = text.find("[")
-            end = text.rfind("]") + 1
-        if start == -1 or end == 0:
-            raise ValueError(f"No JSON found in response: {text[:200]}")
-        return json.loads(text[start:end])
+        return PreparedPrompt(
+            agent_role=self.role.value,
+            model_preference=self.profile.model_preference,
+            prompt_text=prompt_text,
+            output_model_name=self._output_model().__name__,
+            tool_results=tool_results,
+        )
+
+    def parse(self, response_text: str) -> BaseModel:
+        """fork 응답 텍스트를 Pydantic 모델로 파싱합니다."""
+        model_cls = self._output_model()
+        result = parse_and_validate(response_text, model_cls)
+        self._audit.log_agent_call(
+            self.role,
+            f"parse: output_model={model_cls.__name__} success=True",
+        )
+        return result
 
     def reset(self) -> None:
-        self._conversation.clear()
+        pass

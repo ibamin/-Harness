@@ -1,35 +1,42 @@
-"""Main MDR harness executor.
+"""Main MDR harness executor — Claude Code Agent/Fork edition.
 
-Assembles the six agents, the governance components (audit log + human approval
-gate) and the detection-rule feedback loop into a single façade. Each public
-coroutine drives one agent (or the full orchestrated pipeline) while keeping all
-inter-agent activity on a shared audit trail.
+API 호출 없이 동작하는 Prompt-as-Code 오케스트레이션 파사드.
+
+사용 패턴:
+    harness = MDRHarness()
+
+    # 1. 프롬프트 준비
+    prepared = harness.prepare_analysis(sample_hash="abc123")
+
+    # 2. 외부에서 fork 실행 (Claude Code Agent/Fork)
+    response_text = "<fork 응답>"
+
+    # 3. 응답 파싱
+    report = harness.parse_analysis(response_text)
 """
 
 from __future__ import annotations
 
-import inspect
 import logging
 from pathlib import Path
 from typing import Any
 
-from anthropic import Anthropic
+from pydantic import BaseModel
 
 from .agents import (
-    OrchestratorAgent,
     PolicyExpertAgent,
     ReverserAgent,
     SecurityDevAgent,
     ThreatAnalystAgent,
     WebSecurityAgent,
 )
+from .agents.base import PreparedPrompt
 from .config import HarnessConfig
 from .feedback.loop import FeedbackLoop
 from .governance import ApprovalGate, AuditLogger
 from .models.contracts import (
     BehaviorReport,
     DetectionRule,
-    FinalReport,
     ReverseReport,
     WebVulnReport,
 )
@@ -38,58 +45,30 @@ from .models.enums import AgentRole
 logger = logging.getLogger(__name__)
 
 
-async def _resolve(value: Any) -> Any:
-    """Await ``value`` if it is awaitable, otherwise return it unchanged."""
-    if inspect.isawaitable(value):
-        return await value
-    return value
-
-
-def _as_model(value: Any, model_cls: type) -> Any:
-    """Coerce an agent return value into the expected pydantic contract."""
-    if isinstance(value, model_cls):
-        return value
-    if hasattr(value, "model_dump"):
-        return model_cls.model_validate(value.model_dump())
-    if isinstance(value, dict):
-        return model_cls.model_validate(value)
-    raise TypeError(
-        f"Expected {model_cls.__name__}, dict, or BaseModel, got {type(value).__name__}"
-    )
-
-
 class WebAssessmentNotApproved(PermissionError):
-    """Raised when the human approval gate denies a web assessment."""
+    """Human approval gate가 웹 평가를 거부한 경우."""
 
 
 class MDRHarness:
-    """Top-level orchestration façade for the MDR agent harness."""
+    """Prompt-as-Code 기반 MDR 에이전트 오케스트레이션 파사드.
 
-    def __init__(
-        self,
-        config: HarnessConfig | None = None,
-        client: Anthropic | None = None,
-    ):
+    API를 호출하지 않습니다. prepare_*() → fork → parse_*() 패턴을 사용합니다.
+    """
+
+    def __init__(self, config: HarnessConfig | None = None):
         self.config = config or HarnessConfig()
-        self._client = client
 
-        # Governance: a single shared audit log and approval gate.
         self.audit = AuditLogger()
         self.approval = ApprovalGate(
             require_approval=self.config.require_human_approval
         )
 
-        agent_cfg = self.config.agent
+        self.threat_analyst = ThreatAnalystAgent(self.audit)
+        self.reverser = ReverserAgent(self.audit)
+        self.web_security = WebSecurityAgent(self.audit)
+        self.policy_expert = PolicyExpertAgent(self.audit)
+        self.security_dev = SecurityDevAgent(self.audit)
 
-        # The six specialist agents, all sharing the audit logger and client.
-        self.threat_analyst = ThreatAnalystAgent(agent_cfg, self.audit, client)
-        self.reverser = ReverserAgent(agent_cfg, self.audit, client)
-        self.web_security = WebSecurityAgent(agent_cfg, self.audit, client)
-        self.policy_expert = PolicyExpertAgent(agent_cfg, self.audit, client)
-        self.security_dev = SecurityDevAgent(agent_cfg, self.audit, client)
-        self.orchestrator = OrchestratorAgent(agent_cfg, self.audit, client)
-
-        # Detection-rule feedback loop (Policy Expert <-> Threat Analyst).
         self.feedback_loop = FeedbackLoop(
             policy_agent=self.policy_expert,
             analyst_agent=self.threat_analyst,
@@ -98,21 +77,7 @@ class MDRHarness:
             approval=self.approval,
         )
 
-        # Make the specialist agents available to the orchestrator.
-        self._register_agents_with_orchestrator()
-
-    # ------------------------------------------------------------------ #
-    # Orchestrator wiring
-    # ------------------------------------------------------------------ #
-
-    def _register_agents_with_orchestrator(self) -> None:
-        """Register the specialist agents with the orchestrator.
-
-        Supports whichever registration API the orchestrator exposes:
-        ``register_agents(mapping)``, ``register_agent(role, agent)``, or a
-        plain ``agents`` mapping attribute.
-        """
-        agents: dict[AgentRole, Any] = {
+        self._agents = {
             AgentRole.THREAT_ANALYST: self.threat_analyst,
             AgentRole.REVERSER: self.reverser,
             AgentRole.WEB_SECURITY: self.web_security,
@@ -120,81 +85,74 @@ class MDRHarness:
             AgentRole.SECURITY_DEV: self.security_dev,
         }
 
-        if hasattr(self.orchestrator, "register_agents"):
-            self.orchestrator.register_agents(agents)
-            return
-        if hasattr(self.orchestrator, "register_agent"):
-            for _role, agent in agents.items():
-                self.orchestrator.register_agent(agent)
-            return
-        # Fallback: attach / merge a mapping attribute.
-        existing = getattr(self.orchestrator, "agents", None)
-        if isinstance(existing, dict):
-            existing.update(agents)
-        else:
-            setattr(self.orchestrator, "agents", agents)
-
     # ------------------------------------------------------------------ #
-    # Agent entry points
+    # Threat Analyst
     # ------------------------------------------------------------------ #
 
-    async def analyze_behavior(
+    def prepare_analysis(
         self,
         sample_hash: str,
         att_ck_ids: list[str] | None = None,
-    ) -> BehaviorReport:
-        """Run the Threat Analyst on a sample and return its behavior report."""
+    ) -> PreparedPrompt:
+        """ThreatAnalyst용 프롬프트를 준비합니다."""
         input_data: dict[str, Any] = {"sample_hash": sample_hash}
         if att_ck_ids:
             input_data["att_ck_ids"] = att_ck_ids
+        return self.threat_analyst.prepare(input_data)
 
-        result = await _resolve(self.threat_analyst.process(input_data))
-        return _as_model(result, BehaviorReport)
+    def parse_analysis(self, response_text: str) -> BehaviorReport:
+        """ThreatAnalyst fork 응답을 BehaviorReport로 파싱합니다."""
+        return self.threat_analyst.parse(response_text)  # type: ignore[return-value]
 
-    async def generate_detection_rule(
+    # ------------------------------------------------------------------ #
+    # Policy Expert (단일 룰 생성)
+    # ------------------------------------------------------------------ #
+
+    def prepare_detection_rule(
         self,
-        behavior_report: BehaviorReport,
-        test_samples: list[str] | None = None,
-    ) -> DetectionRule:
-        """Produce a detection rule for a behavior report.
+        behavior_report: BehaviorReport | dict[str, Any],
+        *,
+        rule_format: str = "sigma",
+    ) -> PreparedPrompt:
+        """PolicyExpert용 프롬프트를 준비합니다."""
+        if isinstance(behavior_report, BehaviorReport):
+            input_data = behavior_report.model_dump()
+        else:
+            input_data = dict(behavior_report)
+        input_data["rule_format"] = rule_format
+        return self.policy_expert.prepare(input_data)
 
-        With ``test_samples`` the full feedback loop (iterative FP/FN tuning) is
-        run; without them the Policy Expert emits a single untested draft rule.
-        """
-        if test_samples:
-            return await self.feedback_loop.run(behavior_report, test_samples)
+    def parse_detection_rule(self, response_text: str) -> DetectionRule:
+        """PolicyExpert fork 응답을 DetectionRule로 파싱합니다."""
+        return self.policy_expert.parse(response_text)  # type: ignore[return-value]
 
-        logger.info(
-            "No test samples provided; generating a single untested draft rule."
-        )
-        result = await _resolve(
-            self.policy_expert.process(behavior_report.model_dump())
-        )
-        return _as_model(result, DetectionRule)
+    # ------------------------------------------------------------------ #
+    # Reverser
+    # ------------------------------------------------------------------ #
 
-    async def analyze_binary(
+    def prepare_binary_analysis(
         self,
         binary_path: str,
         purpose: str = "",
-    ) -> ReverseReport:
-        """Run the Reverser agent on a binary and return its reverse report."""
+    ) -> PreparedPrompt:
+        """Reverser용 프롬프트를 준비합니다."""
         input_data = {"binary_path": binary_path, "purpose": purpose}
-        result = await _resolve(self.reverser.process(input_data))
-        return _as_model(result, ReverseReport)
+        return self.reverser.prepare(input_data)
 
-    async def assess_web(
+    def parse_binary_analysis(self, response_text: str) -> ReverseReport:
+        """Reverser fork 응답을 ReverseReport로 파싱합니다."""
+        return self.reverser.parse(response_text)  # type: ignore[return-value]
+
+    # ------------------------------------------------------------------ #
+    # Web Security
+    # ------------------------------------------------------------------ #
+
+    def prepare_web_assessment(
         self,
         target_url: str,
         scope: str = "",
-        auth: dict[str, Any] | None = None,
-    ) -> WebVulnReport:
-        """Run a scoped web security assessment behind the human approval gate.
-
-        Raises
-        ------
-        WebAssessmentNotApproved
-            If the approval gate denies the assessment.
-        """
+    ) -> PreparedPrompt:
+        """WebSecurity용 프롬프트를 준비합니다. 사전에 approval gate를 확인합니다."""
         approved = self.approval.request_approval(
             AgentRole.WEB_SECURITY,
             action="web_assessment",
@@ -204,25 +162,94 @@ class MDRHarness:
 
         if not approved:
             raise WebAssessmentNotApproved(
-                f"Web assessment of {target_url} was not approved by a human reviewer."
+                f"Web assessment of {target_url} was not approved."
             )
 
         input_data: dict[str, Any] = {"target_url": target_url, "scope": scope}
-        if auth:
-            input_data["auth"] = auth
+        return self.web_security.prepare(input_data)
 
-        result = await _resolve(self.web_security.process(input_data))
-        return _as_model(result, WebVulnReport)
+    def parse_web_assessment(self, response_text: str) -> WebVulnReport:
+        """WebSecurity fork 응답을 WebVulnReport로 파싱합니다."""
+        return self.web_security.parse(response_text)  # type: ignore[return-value]
 
-    async def run_full_pipeline(self, task: dict[str, Any]) -> FinalReport:
-        """Run the orchestrated end-to-end pipeline for a task."""
-        result = await _resolve(self.orchestrator.run_pipeline(task))
-        return _as_model(result, FinalReport)
+    # ------------------------------------------------------------------ #
+    # Security Dev
+    # ------------------------------------------------------------------ #
+
+    def prepare_code_cleanup(
+        self,
+        reverse_report: ReverseReport | dict[str, Any],
+    ) -> PreparedPrompt:
+        """SecurityDev용 프롬프트를 준비합니다."""
+        if isinstance(reverse_report, ReverseReport):
+            input_data = reverse_report.model_dump()
+        else:
+            input_data = dict(reverse_report)
+        return self.security_dev.prepare(input_data)
+
+    def parse_code_cleanup(self, response_text: str) -> BaseModel:
+        """SecurityDev fork 응답을 파싱합니다."""
+        return self.security_dev.parse(response_text)
+
+    # ------------------------------------------------------------------ #
+    # Generic prepare/parse
+    # ------------------------------------------------------------------ #
+
+    def prepare(
+        self,
+        agent_role: AgentRole,
+        input_data: dict[str, Any],
+        *,
+        extra_instructions: str = "",
+    ) -> PreparedPrompt:
+        """범용 prepare — 에이전트 역할로 선택합니다."""
+        agent = self._agents.get(agent_role)
+        if not agent:
+            raise ValueError(f"Unknown agent role: {agent_role}")
+        return agent.prepare(input_data, extra_instructions=extra_instructions)
+
+    def parse(self, agent_role: AgentRole, response_text: str) -> BaseModel:
+        """범용 parse — 에이전트 역할로 선택합니다."""
+        agent = self._agents.get(agent_role)
+        if not agent:
+            raise ValueError(f"Unknown agent role: {agent_role}")
+        return agent.parse(response_text)
+
+    # ------------------------------------------------------------------ #
+    # Feedback Loop (prepare/parse 체인)
+    # ------------------------------------------------------------------ #
+
+    def prepare_feedback_initial(
+        self,
+        behavior_report: BehaviorReport | dict[str, Any],
+        test_samples: list[dict[str, Any]],
+        *,
+        rule_format: str = "sigma",
+    ) -> PreparedPrompt:
+        """피드백 루프 초기 룰 생성 프롬프트를 준비합니다."""
+        return self.feedback_loop.prepare_initial(
+            behavior_report, test_samples, rule_format=rule_format
+        )
+
+    def prepare_feedback_validate(
+        self,
+        rule: DetectionRule,
+        test_samples: list[dict[str, Any]],
+    ) -> PreparedPrompt:
+        """피드백 루프 검증 프롬프트를 준비합니다."""
+        return self.feedback_loop.prepare_validate(rule, test_samples)
+
+    def prepare_feedback_refine(
+        self,
+        rule: DetectionRule,
+        validation_result: dict[str, Any],
+    ) -> PreparedPrompt:
+        """피드백 루프 개선 프롬프트를 준비합니다."""
+        return self.feedback_loop.prepare_refine(rule, validation_result)
 
     # ------------------------------------------------------------------ #
     # Governance
     # ------------------------------------------------------------------ #
 
     def export_audit_log(self, path: Path | None = None) -> str:
-        """Export the shared audit log as JSON (optionally to ``path``)."""
         return self.audit.export(path)

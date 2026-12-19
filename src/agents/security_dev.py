@@ -28,9 +28,8 @@ class OptimizedSource(BaseModel):
 class SecurityDevAgent(BaseAgent):
     """Makes decompiled code readable and adds security annotations.
 
-    ``process()`` returns an ``OptimizedSource`` when everything is clear, or a
-    ``ClarificationRequest`` for the Reverser when a function cannot be
-    understood from the available context.
+    prepare() 프롬프트에 대한 fork 응답이 OptimizedSource 또는
+    ClarificationRequest JSON을 포함합니다.
     """
 
     role = AgentRole.SECURITY_DEV
@@ -42,6 +41,9 @@ class SecurityDevAgent(BaseAgent):
         "- 근거 없이 함수의 목적을 추측하지 않습니다. 불명확하면 질문으로 남깁니다.\n"
         "- 응답은 반드시 요청된 JSON 스키마만 출력합니다."
     )
+
+    def _output_model(self) -> type:
+        return OptimizedSource
 
     # ------------------------------------------------------------------ tools
 
@@ -156,102 +158,7 @@ class SecurityDevAgent(BaseAgent):
             "output": output,
         }
 
-    # ---------------------------------------------------------------- process
-
-    async def process(self, input_data: dict[str, Any]) -> OptimizedSource | ClarificationRequest:
-        if "binary_path" not in input_data or "decompiled_code" not in input_data:
-            raise ValueError(
-                "SecurityDevAgent.process() expects a ReverseReport (binary_path, decompiled_code)"
-            )
-        report = ReverseReport.model_validate(
-            {k: v for k, v in input_data.items() if k in ReverseReport.model_fields}
-        )
-        if not report.decompiled_code.strip():
-            return self._clarify(
-                ClarificationRequest(
-                    func_id="*",
-                    question="디컴파일된 코드가 비어 있습니다. 디컴파일 결과를 다시 제공해 주세요.",
-                    context=report.summary,
-                )
-            )
-
-        # Answers to earlier ClarificationRequests, if the Reverser supplied any.
-        clarifications = input_data.get("clarifications") or []
-
-        data = self._analyze(report, clarifications)
-
-        unclear = data.get("unclear") or []
-        if unclear:
-            return self._clarify(self._build_clarification(unclear, report))
-
-        source = str(data.get("source", "")).strip()
-        if not source:
-            raise ValueError("LLM returned neither optimized source nor unclear functions")
-
-        check = self.build_check(source)
-        result = OptimizedSource(
-            binary_path=report.binary_path,
-            source=source,
-            annotations=[str(a) for a in data.get("annotations", [])],
-            build_check=check,
-            summary=str(data.get("summary", "")),
-        )
-        self._audit.log_message(
-            self.role,
-            AgentRole.ORCHESTRATOR,
-            "OptimizedSource",
-            f"{report.binary_path}: {len(source)} chars, build_ok={check['ok']}",
-        )
-        return result
-
     # ---------------------------------------------------------------- helpers
-
-    def _analyze(self, report: ReverseReport, clarifications: list[Any]) -> dict[str, Any]:
-        func_lines = [
-            f"- {fid}: {fm.name} @ {fm.address}"
-            f"{' [suspicious]' if fm.suspicious else ''}"
-            f"{' - ' + fm.notes if fm.notes else ''}"
-            for fid, fm in report.func_map.items()
-        ]
-        parts = [
-            "다음 디컴파일 결과를 읽기 쉽게 정리하고 보안 주석을 추가하세요.",
-            f"## 대상\n{report.binary_path}",
-            f"## 리버서 요약\n{report.summary or '(없음)'}",
-            "## 함수 목록\n" + ("\n".join(func_lines) or "(없음)"),
-            "## 호출 그래프\n"
-            + (
-                "\n".join(f"- {src} -> {', '.join(dst)}" for src, dst in report.call_graph.items())
-                or "(없음)"
-            ),
-            "## 리버서가 표시한 주의 로직\n"
-            + ("\n".join(f"- {s}" for s in report.suspicious_logic) or "(없음)"),
-        ]
-        if clarifications:
-            parts.append(
-                "## 이전 질문에 대한 리버서 답변\n" + "\n".join(f"- {c}" for c in clarifications)
-            )
-        parts.append(f"## 디컴파일 코드\n```c\n{report.decompiled_code}\n```")
-        parts.append(
-            "## 작업\n"
-            "1. optimize_code: 의미 있는 이름으로 변경, 불필요한 임시 변수/캐스팅 정리 (동작 불변).\n"
-            "2. add_annotations: 보안상 의미 있는 지점마다 `// [SEC] ...` 주석 추가.\n"
-            "3. 주어진 정보만으로 목적을 판단할 수 없는 함수가 있으면 코드를 작성하지 말고 "
-            "unclear 목록에 넣으세요.\n\n"
-            "## 출력 형식 (JSON만 출력)\n"
-            "{\n"
-            '  "unclear": [{"func_id": "<함수 id>", "question": "<질문>", "context": "<관련 코드/근거>"}],\n'
-            '  "source": "<정리 및 주석이 완료된 전체 소스. unclear가 있으면 빈 문자열>",\n'
-            '  "annotations": ["<추가한 보안 주석 요약>", ...],\n'
-            '  "summary": "<코드 동작 요약>"\n'
-            "}"
-        )
-        # Tool-use loop: the model may call optimize_code / add_annotations /
-        # build_check before returning its final JSON answer.
-        text, _ = self._run_agentic_loop([{"role": "user", "content": "\n\n".join(parts)}])
-        data = self._parse_json_response(text)
-        if not isinstance(data, dict):
-            raise ValueError("Expected a JSON object from the LLM")
-        return data
 
     @staticmethod
     def _build_clarification(unclear: list[Any], report: ReverseReport) -> ClarificationRequest:

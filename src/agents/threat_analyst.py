@@ -16,7 +16,6 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from ..config import AgentConfig
 from ..governance.audit import AuditLogger
 from ..governance.sandbox import SandboxConfig
 from ..models.contracts import (
@@ -84,13 +83,14 @@ class ThreatAnalystAgent(BaseAgent):
 
     def __init__(
         self,
-        config: AgentConfig | None = None,
         audit_logger: AuditLogger | None = None,
-        client: Any | None = None,
         sandbox: SandboxConfig | None = None,
     ):
-        super().__init__(config=config, audit_logger=audit_logger, client=client)
+        super().__init__(audit_logger=audit_logger)
         self._sandbox = sandbox or SandboxConfig.for_threat_analyst()
+
+    def _output_model(self) -> type[BaseModel]:
+        return BehaviorReport
 
     # ------------------------------------------------------------------ tools
     def get_tools(self) -> list[dict[str, Any]]:
@@ -324,83 +324,7 @@ class ThreatAnalystAgent(BaseAgent):
             ),
         }
 
-    # ---------------------------------------------------------------- process
-    async def process(self, input_data: dict[str, Any]) -> BaseModel:
-        """Dispatch to behavior-analysis or rule-validation mode.
-
-        - ``sample_hash`` present  -> BehaviorReport (analysis mode)
-        - ``rule_id`` present      -> ValidationReport (rule-test mode)
-        """
-        if isinstance(input_data, BaseModel):
-            input_data = input_data.model_dump()
-
-        if "rule_id" in input_data:
-            return await self._validate_rule(input_data)
-        if "sample_hash" in input_data:
-            return await self._analyze_sample(input_data)
-
-        raise ValueError(
-            "ThreatAnalystAgent.process requires either 'sample_hash' "
-            "(analysis) or 'rule_id' (validation) in input_data."
-        )
-
-    # --------------------------------------------------------- analysis mode
-    async def _analyze_sample(self, input_data: dict[str, Any]) -> BehaviorReport:
-        sample_hash = input_data["sample_hash"]
-        requested_ids = input_data.get("att_ck_ids", [])
-
-        self._audit.log_agent_call(
-            self.role, f"analyze sample={sample_hash} sandbox={self._sandbox.isolation}"
-        )
-
-        prompt = (
-            "격리된 분석 환경에서 아래 샘플의 동적 행위를 관찰한 결과를 보고하세요.\n\n"
-            f"- sample_hash: {sample_hash}\n"
-            f"- 사전 식별된 ATT&CK 후보: {requested_ids or '없음'}\n"
-            f"- 샌드박스: isolation={self._sandbox.isolation}, "
-            f"network={self._sandbox.network}\n\n"
-            "다음 JSON 스키마에 정확히 맞춰 단일 JSON 객체로만 응답하세요:\n"
-            "{\n"
-            '  "sample_hash": str,\n'
-            '  "att_ck_ids": [str],              // 예: ["T1059.001", "T1547.001"]\n'
-            '  "processes": [{"pid": int, "name": str, "parent": str, "cmdline": str}],\n'
-            '  "registry": [{"key": str, "action": str, "value": str}],\n'
-            '  "network": [{"dst": str, "protocol": str, "bytes_sent": int, "bytes_recv": int}],\n'
-            '  "files": [{"path": str, "action": str}],\n'
-            '  "summary": str                    // 한국어 요약\n'
-            "}\n"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        raw, tool_history = self._run_agentic_loop(messages)
-
-        if not raw.strip():
-            logger.warning(
-                "Empty final text for sample=%s; falling back to %d tool result(s).",
-                sample_hash, len(tool_history),
-            )
-            data = self._behavior_data_from_tools(sample_hash, tool_history)
-        else:
-            try:
-                data = self._parse_json_response(raw)
-            except (ValueError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    "Failed to parse behavior JSON (%s); using tool-history fallback.",
-                    exc,
-                )
-                data = self._behavior_data_from_tools(sample_hash, tool_history)
-        if not isinstance(data, dict):
-            data = {}
-
-        report = self._build_behavior_report(sample_hash, requested_ids, data)
-
-        self._audit.log_message(
-            source=self.role,
-            target=AgentRole.POLICY_EXPERT,
-            data_contract="BehaviorReport",
-            detail=f"sample={sample_hash} attck={report.att_ck_ids}",
-        )
-        return report
+    # ---------------------------------------------------------------- helpers
 
     def _build_behavior_report(
         self,
@@ -432,87 +356,3 @@ class ThreatAnalystAgent(BaseAgent):
             summary=data.get("summary", ""),
         )
 
-    # ------------------------------------------------------- validation mode
-    async def _validate_rule(self, input_data: dict[str, Any]) -> ValidationReport:
-        request = (
-            input_data
-            if isinstance(input_data, RuleTestRequest)
-            else RuleTestRequest(**input_data)
-        )
-
-        self._audit.log_agent_call(
-            self.role,
-            f"validate rule={request.rule_id} format={request.format} "
-            f"samples={len(request.test_samples)}",
-        )
-
-        prompt = (
-            "후보 탐지 룰을 샘플 집합에 대해 재생(replay)하여 탐지 정확도를 평가하세요.\n\n"
-            f"- rule_id: {request.rule_id}\n"
-            f"- format: {request.format}\n"
-            f"- test_samples ({len(request.test_samples)}개): "
-            f"{request.test_samples}\n\n"
-            "룰 본문:\n"
-            f"```\n{request.rule_body}\n```\n\n"
-            "각 샘플의 행위를 재현한 뒤, 룰이 올바르게 동작했는지 집계하세요. "
-            "정탐(TP), 오탐(FP), 미탐(FN)을 세고, 경계 사례와 놓친 행위, "
-            "잘못 발동한 상황을 정리하세요.\n\n"
-            "다음 JSON 스키마에 정확히 맞춰 단일 JSON 객체로만 응답하세요:\n"
-            "{\n"
-            '  "rule_id": str,\n'
-            '  "tp_count": int,\n'
-            '  "fp_count": int,\n'
-            '  "fn_count": int,\n'
-            '  "total_samples": int,\n'
-            '  "edge_cases": [str],\n'
-            '  "missed_behaviors": [str],\n'
-            '  "false_triggers": [str]\n'
-            "}\n"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        raw, tool_history = self._run_agentic_loop(messages)
-
-        if not raw.strip():
-            # Tool results alone cannot establish TP/FP/FN counts, so the
-            # fallback is an all-zero report over the requested sample set.
-            logger.warning(
-                "Empty final text for rule=%s after %d tool call(s); "
-                "returning zero-count fallback.",
-                request.rule_id, len(tool_history),
-            )
-            data = {}
-        else:
-            try:
-                data = self._parse_json_response(raw)
-            except (ValueError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    "Failed to parse validation JSON (%s); using fallback.", exc
-                )
-                data = {}
-        if not isinstance(data, dict):
-            data = {}
-
-        report = ValidationReport(
-            rule_id=data.get("rule_id") or request.rule_id,
-            tp_count=int(data.get("tp_count", 0)),
-            fp_count=int(data.get("fp_count", 0)),
-            fn_count=int(data.get("fn_count", 0)),
-            total_samples=int(
-                data.get("total_samples", len(request.test_samples))
-            ),
-            edge_cases=list(data.get("edge_cases", [])),
-            missed_behaviors=list(data.get("missed_behaviors", [])),
-            false_triggers=list(data.get("false_triggers", [])),
-        )
-
-        self._audit.log_message(
-            source=self.role,
-            target=AgentRole.POLICY_EXPERT,
-            data_contract="ValidationReport",
-            detail=(
-                f"rule={report.rule_id} tp={report.tp_count} "
-                f"fp={report.fp_count} fn={report.fn_count}"
-            ),
-        )
-        return report

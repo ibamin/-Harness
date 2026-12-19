@@ -15,7 +15,6 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from ..config import AgentConfig
 from ..governance.audit import AuditLogger
 from ..governance.sandbox import SandboxConfig
 from ..models.contracts import (
@@ -51,13 +50,14 @@ class ReverserAgent(BaseAgent):
 
     def __init__(
         self,
-        config: AgentConfig | None = None,
         audit_logger: AuditLogger | None = None,
-        client: Any | None = None,
         sandbox: SandboxConfig | None = None,
     ):
-        super().__init__(config=config, audit_logger=audit_logger, client=client)
+        super().__init__(audit_logger=audit_logger)
         self._sandbox = sandbox or SandboxConfig.for_reverser()
+
+    def _output_model(self) -> type[BaseModel]:
+        return ReverseReport
 
     # ------------------------------------------------------------------ tools
     def get_tools(self) -> list[dict[str, Any]]:
@@ -514,136 +514,6 @@ class ReverserAgent(BaseAgent):
                 f"({len(tool_history)}건)를 기반으로 구성한 보고서입니다."
             ),
         }
-
-    def _run_and_parse(
-        self, messages: list[dict[str, Any]], binary_path: str, label: str
-    ) -> dict[str, Any]:
-        """Run the agentic loop and return parsed report data, falling back
-        to tool-history-derived data when the final text is empty/unparseable."""
-        raw, tool_history = self._run_agentic_loop(messages)
-
-        if not raw.strip():
-            logger.warning(
-                "Empty final text (%s); falling back to %d tool result(s).",
-                label, len(tool_history),
-            )
-            data = self._reverse_data_from_tools(binary_path, tool_history)
-        else:
-            try:
-                data = self._parse_json_response(raw)
-            except (ValueError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    "Failed to parse %s JSON (%s); using tool-history fallback.",
-                    label, exc,
-                )
-                data = self._reverse_data_from_tools(binary_path, tool_history)
-        return data if isinstance(data, dict) else {}
-
-    # ---------------------------------------------------------------- process
-    async def process(self, input_data: dict[str, Any]) -> BaseModel:
-        """Dispatch to full-analysis or clarification mode.
-
-        - ``binary_path`` present  -> ReverseReport (full analysis)
-        - ``func_id`` present      -> ReverseReport (function-focused answer)
-        """
-        if isinstance(input_data, ClarificationRequest):
-            return await self._clarify(input_data)
-        if isinstance(input_data, BaseModel):
-            input_data = input_data.model_dump()
-
-        if "func_id" in input_data and "binary_path" not in input_data:
-            return await self._clarify(ClarificationRequest(**input_data))
-        if "binary_path" in input_data:
-            return await self._analyze_binary(input_data)
-
-        raise ValueError(
-            "ReverserAgent.process requires either 'binary_path' (analysis) "
-            "or 'func_id' (clarification) in input_data."
-        )
-
-    # --------------------------------------------------------- analysis mode
-    async def _analyze_binary(self, input_data: dict[str, Any]) -> ReverseReport:
-        binary_path = input_data["binary_path"]
-        purpose = input_data.get("analysis_purpose", "탐지/개발 파이프라인 지원")
-
-        self._audit.log_agent_call(
-            self.role, f"analyze binary={binary_path} purpose={purpose}"
-        )
-
-        prompt = (
-            "아래 바이너리를 정적으로 디컴파일/분석한 결과를 보고하세요.\n\n"
-            f"- binary_path: {binary_path}\n"
-            f"- analysis_purpose: {purpose}\n"
-            f"- 샌드박스: isolation={self._sandbox.isolation}, "
-            f"network={self._sandbox.network}\n\n"
-            "주요 로직, 함수 맵, 호출 그래프, 의심 패턴을 정리하세요.\n\n"
-            "다음 JSON 스키마에 정확히 맞춰 단일 JSON 객체로만 응답하세요:\n"
-            "{\n"
-            '  "binary_path": str,\n'
-            '  "decompiled_code": str,          // 핵심 의사코드 발췌\n'
-            '  "func_map": {                    // key = 함수 식별자\n'
-            '     "<func_id>": {"address": str, "name": str, "decompiled": str,\n'
-            '                   "suspicious": bool, "notes": str}\n'
-            "  },\n"
-            '  "call_graph": { "<caller>": ["<callee>", ...] },\n'
-            '  "suspicious_logic": [str],\n'
-            '  "summary": str                   // 한국어 요약\n'
-            "}\n"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        data = self._run_and_parse(messages, binary_path, "reverse")
-
-        report = self._build_reverse_report(binary_path, data)
-
-        self._audit.log_message(
-            source=self.role,
-            target=AgentRole.SECURITY_DEV,
-            data_contract="ReverseReport",
-            detail=f"binary={binary_path} funcs={len(report.func_map)}",
-        )
-        return report
-
-    # ----------------------------------------------------- clarification mode
-    async def _clarify(self, request: ClarificationRequest) -> ReverseReport:
-        self._audit.log_agent_call(
-            self.role, f"clarify func={request.func_id} q={request.question[:80]}"
-        )
-
-        prompt = (
-            "개발 에이전트의 후속 질문입니다. 지정된 함수에 집중하여 상세히 답하세요.\n\n"
-            f"- func_id: {request.func_id}\n"
-            f"- question: {request.question}\n"
-            f"- context: {request.context or '없음'}\n\n"
-            "해당 함수의 디컴파일 상세, 역할, 의심 여부, 호출 관계를 보고하세요.\n\n"
-            "다음 JSON 스키마에 정확히 맞춰 단일 JSON 객체로만 응답하세요:\n"
-            "{\n"
-            '  "binary_path": str,\n'
-            '  "decompiled_code": str,\n'
-            '  "func_map": {\n'
-            f'     "{request.func_id}": {{"address": str, "name": str,\n'
-            '          "decompiled": str, "suspicious": bool, "notes": str}\n'
-            "  },\n"
-            '  "call_graph": { "<caller>": ["<callee>", ...] },\n'
-            '  "suspicious_logic": [str],\n'
-            '  "summary": str                   // 질문에 대한 답변 요약\n'
-            "}\n"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        data = self._run_and_parse(messages, request.context or "", "clarification")
-
-        report = self._build_reverse_report(
-            data.get("binary_path", request.context or ""), data
-        )
-
-        self._audit.log_message(
-            source=self.role,
-            target=AgentRole.SECURITY_DEV,
-            data_contract="ReverseReport",
-            detail=f"clarify func={request.func_id}",
-        )
-        return report
 
     # --------------------------------------------------------------- helpers
     def _build_reverse_report(

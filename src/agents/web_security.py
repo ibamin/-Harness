@@ -10,12 +10,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import time
 from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from ..config import AgentConfig
 from ..governance.audit import AuditLogger
 from ..governance.sandbox import SandboxConfig
 from ..models.contracts import VulnFinding, WebVulnReport
@@ -47,13 +45,14 @@ class WebSecurityAgent(BaseAgent):
 
     def __init__(
         self,
-        config: AgentConfig | None = None,
         audit_logger: AuditLogger | None = None,
-        client: Any | None = None,
         sandbox: SandboxConfig | None = None,
     ):
-        super().__init__(config=config, audit_logger=audit_logger, client=client)
+        super().__init__(audit_logger=audit_logger)
         self._sandbox = sandbox
+
+    def _output_model(self) -> type[BaseModel]:
+        return WebVulnReport
 
     # ------------------------------------------------------------------ tools
     def get_tools(self) -> list[dict[str, Any]]:
@@ -356,86 +355,6 @@ class WebSecurityAgent(BaseAgent):
         if isinstance(scan_duration, (int, float)):
             data["scan_duration_sec"] = scan_duration
         return data
-
-    # ---------------------------------------------------------------- process
-    async def process(self, input_data: dict[str, Any]) -> BaseModel:
-        """Run an OWASP Top 10 review and return a WebVulnReport."""
-        if isinstance(input_data, BaseModel):
-            input_data = input_data.model_dump()
-
-        target_url = input_data.get("target_url")
-        if not target_url:
-            raise ValueError(
-                "WebSecurityAgent.process requires 'target_url' in input_data."
-            )
-
-        scope = input_data.get("scope", "")
-        auth = input_data.get("auth") or {}
-
-        # Scope the sandbox network to the target host if not preconfigured.
-        if self._sandbox is None:
-            self._sandbox = SandboxConfig.for_web_security(
-                target_hosts=[scope] if scope else [target_url]
-            )
-
-        self._audit.log_agent_call(
-            self.role,
-            f"web review target={target_url} scope={scope or 'n/a'} "
-            f"auth={'yes' if auth else 'no'}",
-        )
-
-        prompt = (
-            "아래 웹 애플리케이션을 OWASP Top 10 기준으로 점검하고 개선점을 보고하세요.\n\n"
-            f"- target_url: {target_url}\n"
-            f"- scope: {scope or '명시되지 않음 (target_url 범위로 한정)'}\n"
-            f"- 인증 사용: {'예' if auth else '아니오'}\n\n"
-            "승인된 범위 내에서만 점검하며, 각 발견의 위치/심각도/설명/재현 경로/"
-            "개선 권고를 정리하세요. severity 는 "
-            "critical|high|medium|low|info 중 하나입니다.\n\n"
-            "다음 JSON 스키마에 정확히 맞춰 단일 JSON 객체로만 응답하세요:\n"
-            "{\n"
-            '  "target_url": str,\n'
-            '  "scope": str,\n'
-            '  "vulns": [\n'
-            '     {"vuln_type": str, "url": str, "severity": str,\n'
-            '      "description": str, "poc": str, "reproduction_path": str}\n'
-            "  ],\n"
-            '  "summary": str                   // 한국어 요약 및 우선 개선 권고\n'
-            "}\n"
-        )
-
-        messages = [{"role": "user", "content": prompt}]
-        start = time.monotonic()
-        raw, tool_history = self._run_agentic_loop(messages)
-        duration = time.monotonic() - start
-
-        if not raw.strip():
-            logger.warning(
-                "Empty final text for target=%s; falling back to %d tool result(s).",
-                target_url, len(tool_history),
-            )
-            data = self._data_from_tools(target_url, scope, tool_history)
-        else:
-            try:
-                data = self._parse_json_response(raw)
-            except (ValueError, json.JSONDecodeError) as exc:
-                logger.warning(
-                    "Failed to parse web-vuln JSON (%s); using tool-history fallback.",
-                    exc,
-                )
-                data = self._data_from_tools(target_url, scope, tool_history)
-        if not isinstance(data, dict):
-            data = {}
-
-        report = self._build_report(target_url, scope, duration, data)
-
-        self._audit.log_message(
-            source=self.role,
-            target=AgentRole.ORCHESTRATOR,
-            data_contract="WebVulnReport",
-            detail=f"target={target_url} findings={len(report.vulns)}",
-        )
-        return report
 
     # --------------------------------------------------------------- helpers
     def _build_report(
